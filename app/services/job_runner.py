@@ -2,7 +2,10 @@ import json
 import logging
 from datetime import datetime, timezone
 
+from requests import HTTPError
 from sqlalchemy import or_
+from requests.exceptions import ConnectTimeout, RequestException
+from urllib3.exceptions import NewConnectionError
 
 from app.extensions import db
 from app.models import Job, RunHistory
@@ -103,8 +106,8 @@ class JobRunner:
     def _dispatch(self, run, job, allow_deletes=False):
         """Preflight, record the settings and start rclone for ``run``.
 
-        Returns False (run marked held, rclone untouched) if a safety check
-        failed, True once rclone has accepted the job and the run is committed.
+        Returns False for held runs and failed starts, True once rclone
+        has accepted the job and the run is committed.
         """
         dry_run = run.triggered_by == "dry_run"
         config = job.to_rclone_config(dry_run=dry_run)
@@ -128,11 +131,31 @@ class JobRunner:
             preview = job.preview_deletes is not False and "MaxDelete" in config
 
         run.config_snapshot = json.dumps(snapshot)
-        if preview:
-            self._start_preview(run, snapshot)
-        else:
-            self._launch(run, job, snapshot)
+        try:
+            if preview:
+                self._start_preview(run, snapshot)
+            else:
+                self._launch(run, job, snapshot)
+        except (RequestException, KeyError, TypeError) as exc:
+            if run.triggered_by not in ("schedule", "auto_retry"):
+                raise
+            self._failed_start(run, exc)
+            return False
         return True
+
+    def _failed_start(self, run, exc):
+        # A lost response can mean rclone already started the transfer.
+        # Only retry when the connection was never established.
+        reason = getattr(exc.args[0], "reason", None) if exc.args else None
+        refused = isinstance(exc, ConnectTimeout) or isinstance(reason, NewConnectionError)
+        run.phase = None
+        run.rclone_jobid = None
+        run.status = "failed"
+        run.finished_at = datetime.utcnow()
+        run.error_message = f"Failed to start rclone job: {exc}"
+        db.session.commit()
+        self._update_bandwidth()
+        self._notify_result(run, retryable=refused)
 
     def _launch(self, run, job, snapshot):
         """Start the run's real rclone job from its recorded settings."""
@@ -213,6 +236,11 @@ class JobRunner:
         try:
             self._launch(run, job, snapshot)
         except Exception as exc:
+            if run.triggered_by in ("schedule", "auto_retry") and isinstance(
+                exc, (RequestException, KeyError, TypeError)
+            ):
+                self._failed_start(run, exc)
+                return
             db.session.rollback()
             run.status = "failed"
             run.finished_at = datetime.utcnow()
@@ -423,6 +451,9 @@ class JobRunner:
             logger.debug("No live stats for Run #%d: %s", run.id, exc)
             return
         self.suspects.observe_active(run.id, stats.get("transferring"))
+        # A restarted daemon returns an empty group before the next status poll.
+        if not any(stats.get(k) for k in ("bytes", "transfers", "checks", "deletes", "errors")):
+            return
         # Snapshot the totals as the run goes. If rclone dies with the server,
         # nothing can be fetched afterwards and the run would read 0 bytes /
         # 0 files; the last snapshot is then the best record of what it did.
@@ -437,8 +468,15 @@ class JobRunner:
 
     def check_and_update_runs(self):
         for run_id, rclone_jobid in list(self._active_runs.items()):
+            missing = False
             try:
                 status = self.rclone.job_status(rclone_jobid)
+            except HTTPError as exc:
+                if str(exc) != "job not found":
+                    continue
+                missing = True
+                # rclone no longer knows the result. Keep the last saved counters.
+                status = {"finished": True, "success": False, "error": "rclone job not found"}
             except Exception:
                 continue
 
@@ -463,8 +501,10 @@ class JobRunner:
                 if status.get("error"):
                     run.error_message = str(status["error"])
 
-                self.collect_errors(run)
-                stats = self._save_final_stats(run)
+                stats = None
+                if not missing:
+                    self.collect_errors(run)
+                    stats = self._save_final_stats(run)
                 # Failures not tied to a file (listing, deleting, ...) only show
                 # up as rclone's last error; keep it if nothing else explains
                 # the failure.
@@ -485,29 +525,34 @@ class JobRunner:
                 db.session.commit()
                 del self._active_runs[run_id]
 
+                # A lost sync may already have used its entire deletion allowance.
+                snapshot = (run.get_config_snapshot() or {}) if missing else {}
+                if snapshot.get("sync_type") == "sync" and "MaxDelete" in (snapshot.get("config") or {}):
+                    self._emit_finished(run)
+                    continue
+
                 # Auto-retry on failure (never after a safety stop)
-                will_retry = False
-                if (
-                    not success
-                    and not run.guard
-                    and not run.is_dry_run
-                    and run_id not in self._pending_retries
-                ):
-                    job = db.session.get(Job, run.job_id)
-                    if (
-                        job
-                        and job.auto_resume
-                        and run.retry_count < job.max_retries
-                    ):
-                        self._schedule_retry(run, job.retry_delay_seconds)
-                        will_retry = True
-                self._emit_finished(run, will_retry=will_retry)
+                self._notify_result(run, retryable=not success)
 
         # Limits depend on the time of day and on which runs are active, so
         # this also opens and closes bandwidth windows.
         self._update_bandwidth()
         if self.restic is not None:
             self.restic.reap_orphans()
+
+    def _notify_result(self, run, retryable):
+        will_retry = False
+        if (
+            retryable
+            and not run.guard
+            and not run.is_dry_run
+            and run.id not in self._pending_retries
+        ):
+            job = db.session.get(Job, run.job_id)
+            if job and job.auto_resume and run.retry_count < job.max_retries:
+                self._schedule_retry(run, job.retry_delay_seconds)
+                will_retry = True
+        self._emit_finished(run, will_retry=will_retry)
 
     def restore_active_runs(self, engine=None):
         """On startup, restore tracking or resume interrupted runs.
@@ -697,10 +742,10 @@ class JobRunner:
             )
             return None
 
-        # Mark old run as interrupted (if not already). A restic run that
+        # Mark old run as interrupted (if not already). A failed start or restic run that
         # failed stays failed: it ended on its own, so "interrupted" would
         # hide the failure (it is a retry of it, not a continuation).
-        keep_failed = old_run.is_restic and old_run.status == "failed"
+        keep_failed = old_run.status == "failed" and (old_run.is_restic or old_run.rclone_jobid is None)
         if old_run.status not in ("interrupted", "stopped") and not keep_failed:
             old_run.status = "interrupted"
             old_run.finished_at = old_run.finished_at or datetime.utcnow()
@@ -733,7 +778,7 @@ class JobRunner:
 
         try:
             if not self._dispatch(new_run, job):
-                return new_run  # held by a safety check
+                return new_run  # held or failed to start
             self._active_runs[new_run.id] = new_run.rclone_jobid
             logger.info(
                 "Resumed job '%s' as Run #%d (retry #%d, reason=%s)",
@@ -770,7 +815,7 @@ class JobRunner:
             with app.app_context():
                 self._pending_retries.discard(run_id)
                 run = db.session.get(RunHistory, run_id)
-                if not run or run.status != "failed" or run.guard:
+                if not run or run.status != "failed" or not run.can_resume:
                     return  # status changed (e.g., user manually restarted)
                 self._resume_run(run, reason="auto_retry")
 
